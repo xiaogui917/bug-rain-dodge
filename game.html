@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bug Rain Dodge</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { height: 100%; margin: 0; background: #050810; overflow: hidden; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100dvh * 9 / 16));
+    height: auto;
+    border-radius: 18px;
+    box-shadow: 0 0 80px rgba(56, 189, 248, .18);
+    touch-action: none;
+  }
+  @media (max-width: 560px) { canvas { width: 100vw; border-radius: 0; } }
+</style>
+</head>
+<body>
+<canvas id="game" width="540" height="960"
+  aria-label="Bug Rain Dodge: dodge red bugs, catch green checks"></canvas>
+<script>
+(() => {
+  "use strict";
+
+  const W = 540, H = 960;
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const TAU = Math.PI * 2;
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+  const rand = (a, b) => a + Math.random() * (b - a);
+
+  function rr(c, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  function circleRect(cx, cy, r, rx, ry, rw, rh) {
+    const nx = clamp(cx, rx, rx + rw);
+    const ny = clamp(cy, ry, ry + rh);
+    return (cx - nx) ** 2 + (cy - ny) ** 2 < r * r;
+  }
+
+  // Static background: gradient, grid, stars and the ground line.
+  const bg = document.createElement("canvas");
+  bg.width = W;
+  bg.height = H;
+  (function paintBackground() {
+    const b = bg.getContext("2d");
+
+    const g = b.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#0a1020");
+    g.addColorStop(0.55, "#0e1830");
+    g.addColorStop(1, "#091324");
+    b.fillStyle = g;
+    b.fillRect(0, 0, W, H);
+
+    const glow = b.createRadialGradient(W / 2, 120, 30, W / 2, 120, 480);
+    glow.addColorStop(0, "rgba(56,189,248,0.18)");
+    glow.addColorStop(1, "rgba(56,189,248,0)");
+    b.fillStyle = glow;
+    b.fillRect(0, 0, W, 640);
+
+    let seed = 12345;
+    const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+    for (let i = 0; i < 90; i++) {
+      const x = rnd() * W, y = rnd() * 830, r = rnd() * 1.5 + 0.4;
+      b.fillStyle = `rgba(186,230,253,${0.15 + rnd() * 0.5})`;
+      b.beginPath();
+      b.arc(x, y, r, 0, TAU);
+      b.fill();
+    }
+
+    b.strokeStyle = "rgba(96,140,220,0.09)";
+    b.lineWidth = 1;
+    for (let x = 0; x <= W; x += 60) {
+      b.beginPath(); b.moveTo(x, 0); b.lineTo(x, 884); b.stroke();
+    }
+    for (let y = 0; y <= 884; y += 60) {
+      b.beginPath(); b.moveTo(0, y); b.lineTo(W, y); b.stroke();
+    }
+
+    b.fillStyle = "#07101f";
+    b.fillRect(0, 884, W, H - 884);
+    b.fillStyle = "#1e3a5f";
+    b.fillRect(0, 880, W, 10);
+    b.fillStyle = "rgba(125,211,252,0.45)";
+    b.fillRect(0, 879, W, 2);
+  })();
+
+  const G = {
+    mode: "playing",
+    t: 0,
+    timeLeft: 60,
+    score: 0,
+    lives: 3,
+    player: { x: W / 2, y: H - 178, w: 92, h: 78 },
+    bugs: [],
+    checks: [],
+    parts: [],
+    floats: [],
+    invuln: 0,
+    shake: 0,
+    flash: 0,
+    hint: 3.4,
+    scorePop: 0,
+    spawnBug: 0.05,
+    spawnCheck: 0.6,
+    keys: { left: false, right: false },
+    drag: false,
+    dragX: W / 2,
+    overT: 0,
+    reason: "",
+    best: 0
+  };
+
+  const makeBug = (x, y, r, vy) => ({
+    x, y, r, vy, seed: rand(0, TAU), spin: rand(0, TAU)
+  });
+
+  function start() {
+    G.mode = "playing";
+    G.t = 0;
+    G.timeLeft = 60;
+    G.score = 0;
+    G.lives = 3;
+    G.player.x = W / 2;
+    // Two bugs already falling plus a check: the first seconds are never still.
+    G.bugs = [makeBug(W * 0.3, 110, 22, 190), makeBug(W * 0.72, -40, 24, 225)];
+    G.checks = [{ x: W / 2, y: 130, r: 24, vy: 220, seed: rand(0, TAU) }];
+    G.parts = [];
+    G.floats = [];
+    G.invuln = 0;
+    G.shake = 0;
+    G.flash = 0;
+    G.hint = 3.4;
+    G.scorePop = 0;
+    G.spawnBug = 0.15;
+    G.spawnCheck = 0.7;
+    G.overT = 0;
+    G.reason = "";
+  }
+
+  function end(reason) {
+    if (G.mode !== "playing") return;
+    G.mode = "over";
+    G.reason = reason;
+    G.overT = 0;
+    if (G.score > G.best) G.best = G.score;
+  }
+
+  function burst(x, y, color, n, power) {
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, TAU), s = rand(0.25, 1) * power;
+      G.parts.push({
+        x, y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s - power * 0.25,
+        life: rand(0.35, 0.7),
+        max: 0.7,
+        color,
+        size: rand(2.5, 5)
+      });
+    }
+  }
+
+  function update(dt) {
+    for (let i = G.parts.length - 1; i >= 0; i--) {
+      const p = G.parts[i];
+      p.life -= dt;
+      if (p.life <= 0) { G.parts.splice(i, 1); continue; }
+      p.x += p.vx * dt * 60;
+      p.y += p.vy * dt * 60;
+      p.vy += 12 * dt * 60;
+    }
+    for (let i = G.floats.length - 1; i >= 0; i--) {
+      const f = G.floats[i];
+      f.life -= dt;
+      f.y -= 46 * dt;
+      if (f.life <= 0) G.floats.splice(i, 1);
+    }
+    G.shake = Math.max(0, G.shake - dt * 2.4);
+    G.flash = Math.max(0, G.flash - dt * 2.2);
+    G.scorePop = Math.max(0, G.scorePop - dt * 4);
+
+    if (G.mode === "over") { G.overT += dt; return; }
+
+    G.t += dt;
+    G.timeLeft = Math.max(0, 60 - G.t);
+    G.invuln = Math.max(0, G.invuln - dt);
+    G.hint = Math.max(0, G.hint - dt);
+
+    const prog = Math.min(1, G.t / 60);
+    const p = G.player;
+    const dir = (G.keys.right ? 1 : 0) - (G.keys.left ? 1 : 0);
+    if (G.drag) {
+      p.x += (G.dragX - p.x) * Math.min(1, dt * 16);
+    } else {
+      p.x += dir * 430 * dt;
+    }
+    p.x = clamp(p.x, 48, W - 48);
+
+    G.spawnBug -= dt;
+    if (G.spawnBug <= 0) {
+      G.spawnBug = 0.95 - 0.5 * prog + rand(-0.08, 0.1);
+      const r = rand(19, 26);
+      G.bugs.push(makeBug(rand(40, W - 40), -32, r,
+        (200 + 150 * prog) * rand(0.9, 1.15)));
+    }
+    G.spawnCheck -= dt;
+    if (G.spawnCheck <= 0) {
+      G.spawnCheck = 1.9 - 0.55 * prog + rand(-0.12, 0.15);
+      G.checks.push({
+        x: rand(40, W - 40), y: -32, r: 24,
+        vy: 175 + 45 * prog, seed: rand(0, TAU)
+      });
+    }
+
+    for (let i = G.bugs.length - 1; i >= 0; i--) {
+      const b = G.bugs[i];
+      b.y += b.vy * dt;
+      b.spin = Math.sin(G.t * 2.2 + b.seed) * 0.2;
+      if (b.y - b.r > H) { G.bugs.splice(i, 1); continue; }
+      if (G.invuln <= 0 &&
+          circleRect(b.x, b.y, b.r, p.x - p.w / 2, p.y, p.w, p.h)) {
+        G.bugs.splice(i, 1);
+        G.lives--;
+        G.invuln = 1.5;
+        G.shake = 0.45;
+        G.flash = 0.55;
+        burst(b.x, b.y, "#ef4444", 14, 5);
+        if (G.lives <= 0) end("GAME OVER");
+      }
+    }
+
+    for (let i = G.checks.length - 1; i >= 0; i--) {
+      const c = G.checks[i];
+      c.y += c.vy * dt;
+      if (c.y - c.r > H) { G.checks.splice(i, 1); continue; }
+      if (circleRect(c.x, c.y, c.r, p.x - p.w / 2, p.y, p.w, p.h)) {
+        G.checks.splice(i, 1);
+        G.score += 10;
+        G.scorePop = 1;
+        burst(c.x, c.y, "#22c55e", 12, 4);
+        G.floats.push({ x: c.x, y: c.y - 18, life: 0.7, text: "+10" });
+      }
+    }
+
+    if (G.timeLeft <= 0 && G.mode === "playing") end("TIME'S UP");
+  }
+
+  function drawPlayer(c, cx, cy, t, alpha) {
+    const bob = Math.sin(t * 5) * 2;
+    c.save();
+    c.globalAlpha = alpha;
+    c.fillStyle = "rgba(0,0,0,0.35)";
+    c.beginPath();
+    c.ellipse(cx, cy + 45, 40, 8, 0, 0, TAU);
+    c.fill();
+    c.translate(cx, cy + bob);
+
+    c.strokeStyle = "#38bdf8";
+    c.lineWidth = 3;
+    c.lineCap = "round";
+    c.beginPath(); c.moveTo(-20, -34); c.lineTo(-30, -56); c.stroke();
+    c.beginPath(); c.moveTo(20, -34); c.lineTo(30, -56); c.stroke();
+    c.fillStyle = "#7dd3fc";
+    c.beginPath(); c.arc(-30, -58, 4, 0, TAU); c.fill();
+    c.beginPath(); c.arc(30, -58, 4, 0, TAU); c.fill();
+
+    const g = c.createLinearGradient(0, -39, 0, 39);
+    g.addColorStop(0, "#7dd3fc");
+    g.addColorStop(1, "#0ea5e9");
+    rr(c, -46, -39, 92, 78, 20);
+    c.fillStyle = g;
+    c.fill();
+    c.strokeStyle = "#0369a1";
+    c.lineWidth = 3;
+    c.stroke();
+
+    c.fillStyle = "rgba(255,255,255,0.18)";
+    rr(c, -36, -31, 72, 15, 7.5);
+    c.fill();
+
+    c.fillStyle = "#f8fafc";
+    c.beginPath(); c.arc(-19, -10, 12.5, 0, TAU); c.fill();
+    c.beginPath(); c.arc(19, -10, 12.5, 0, TAU); c.fill();
+    c.fillStyle = "#0b1120";
+    c.beginPath(); c.arc(-19, -8, 6.5, 0, TAU); c.fill();
+    c.beginPath(); c.arc(19, -8, 6.5, 0, TAU); c.fill();
+    c.fillStyle = "#ffffff";
+    c.beginPath(); c.arc(-21.5, -11, 2.4, 0, TAU); c.fill();
+    c.beginPath(); c.arc(16.5, -11, 2.4, 0, TAU); c.fill();
+
+    c.strokeStyle = "#0b1120";
+    c.lineWidth = 2.6;
+    c.beginPath(); c.arc(0, 6, 11, Math.PI * 0.18, Math.PI * 0.82); c.stroke();
+
+    c.fillStyle = "rgba(251,113,133,0.55)";
+    c.beginPath(); c.ellipse(-30, 12, 8, 4.5, 0, 0, TAU); c.fill();
+    c.beginPath(); c.ellipse(30, 12, 8, 4.5, 0, 0, TAU); c.fill();
+    c.restore();
+  }
+
+  function drawBug(c, b) {
+    const r = b.r;
+    c.save();
+    c.translate(b.x, b.y);
+    c.rotate(b.spin);
+
+    c.strokeStyle = "#7f1d1d";
+    c.lineWidth = Math.max(2.2, r * 0.12);
+    c.lineCap = "round";
+    for (let i = -1; i <= 1; i++) {
+      const oy = i * r * 0.34;
+      c.beginPath(); c.moveTo(-r * 0.7, oy); c.lineTo(-r * 1.18, oy - 5); c.stroke();
+      c.beginPath(); c.moveTo(r * 0.7, oy); c.lineTo(r * 1.18, oy - 5); c.stroke();
+    }
+    c.beginPath(); c.moveTo(-r * 0.28, -r * 0.75); c.lineTo(-r * 0.5, -r * 1.15); c.stroke();
+    c.beginPath(); c.moveTo(r * 0.28, -r * 0.75); c.lineTo(r * 0.5, -r * 1.15); c.stroke();
+    c.fillStyle = "#fca5a5";
+    c.beginPath(); c.arc(-r * 0.5, -r * 1.18, 2.2, 0, TAU); c.fill();
+    c.beginPath(); c.arc(r * 0.5, -r * 1.18, 2.2, 0, TAU); c.fill();
+
+    const g = c.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r * 1.15);
+    g.addColorStop(0, "#f87171");
+    g.addColorStop(1, "#dc2626");
+    c.fillStyle = g;
+    c.beginPath(); c.ellipse(0, 0, r, r * 0.82, 0, 0, TAU); c.fill();
+    c.strokeStyle = "#991b1b";
+    c.lineWidth = 2.4;
+    c.stroke();
+
+    c.fillStyle = "#ffffff";
+    c.beginPath(); c.arc(-r * 0.3, -r * 0.08, r * 0.25, 0, TAU); c.fill();
+    c.beginPath(); c.arc(r * 0.3, -r * 0.08, r * 0.25, 0, TAU); c.fill();
+    c.fillStyle = "#1c0a0a";
+    c.beginPath(); c.arc(-r * 0.27, -r * 0.05, r * 0.12, 0, TAU); c.fill();
+    c.beginPath(); c.arc(r * 0.33, -r * 0.05, r * 0.12, 0, TAU); c.fill();
+    c.restore();
+  }
+
+  function drawCheck(c, x, y, r, scale) {
+    c.save();
+    c.translate(x, y);
+    c.scale(scale, scale);
+    c.shadowColor = "rgba(34,197,94,0.9)";
+    c.shadowBlur = 16;
+    c.fillStyle = "#16a34a";
+    c.beginPath(); c.arc(0, 0, r, 0, TAU); c.fill();
+    c.shadowBlur = 0;
+    c.strokeStyle = "#86efac";
+    c.lineWidth = 2.5;
+    c.stroke();
+    c.strokeStyle = "#ffffff";
+    c.lineWidth = r * 0.26;
+    c.lineCap = "round";
+    c.lineJoin = "round";
+    c.beginPath();
+    c.moveTo(-r * 0.36, r * 0.02);
+    c.lineTo(-r * 0.08, r * 0.3);
+    c.lineTo(r * 0.4, -r * 0.3);
+    c.stroke();
+    c.restore();
+  }
+
+  function drawHUD(c) {
+    c.textAlign = "left";
+    c.textBaseline = "alphabetic";
+    c.fillStyle = "rgba(226,232,240,0.65)";
+    c.font = "700 13px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("SCORE", 26, 40);
+
+    const pop = 1 + G.scorePop * 0.18;
+    c.save();
+    c.translate(26, 82);
+    c.scale(pop, pop);
+    c.fillStyle = "#f8fafc";
+    c.font = "800 34px ui-sans-serif, system-ui, sans-serif";
+    c.fillText(String(G.score).padStart(3, "0"), 0, 0);
+    c.restore();
+
+    const bw = 150, bx = W / 2 - bw / 2, by = 30;
+    c.fillStyle = "rgba(148,163,184,0.22)";
+    rr(c, bx, by, bw, 8, 4); c.fill();
+    const frac = G.timeLeft / 60;
+    c.fillStyle = frac < 0.17 ? "#f87171" : "#38bdf8";
+    rr(c, bx, by, Math.max(4, bw * frac), 8, 4); c.fill();
+
+    for (let i = 0; i < 3; i++) {
+      const lx = W - 34 - i * 38, ly = 34;
+      const alive = i < G.lives;
+      c.save();
+      c.globalAlpha = alive ? 1 : 0.22;
+      rr(c, lx - 15, ly - 13, 30, 26, 8);
+      c.fillStyle = alive ? "#38bdf8" : "#334155";
+      c.fill();
+      c.strokeStyle = alive ? "#7dd3fc" : "#475569";
+      c.lineWidth = 1.5;
+      c.stroke();
+      if (alive) {
+        c.fillStyle = "#0b1120";
+        c.beginPath(); c.arc(lx - 6, ly - 2, 3.2, 0, TAU); c.fill();
+        c.beginPath(); c.arc(lx + 6, ly - 2, 3.2, 0, TAU); c.fill();
+      }
+      c.restore();
+    }
+    c.textAlign = "right";
+    c.fillStyle = "rgba(226,232,240,0.65)";
+    c.font = "700 11px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("LIVES", W - 22, 72);
+  }
+
+  function drawIntro(c) {
+    if (G.t > 3.2) return;
+    c.save();
+    c.globalAlpha = Math.min(1, (3.2 - G.t) / 0.8);
+    c.textAlign = "center";
+    c.fillStyle = "#f8fafc";
+    c.font = "800 34px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("BUG RAIN DODGE", W / 2, 168);
+    c.fillStyle = "rgba(148,163,184,0.9)";
+    c.font = "600 15px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("dodge the bugs · catch the checks", W / 2, 196);
+    c.restore();
+  }
+
+  function drawHint(c) {
+    if (G.hint <= 0) return;
+    c.save();
+    c.globalAlpha = Math.min(1, G.hint / 0.7);
+    c.textAlign = "center";
+    c.fillStyle = "rgba(15,23,42,0.88)";
+    rr(c, W / 2 - 150, 888, 300, 60, 14);
+    c.fill();
+    c.strokeStyle = "rgba(56,189,248,0.45)";
+    c.lineWidth = 1.5;
+    c.stroke();
+    c.fillStyle = "#e2e8f0";
+    c.font = "700 19px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("← →  /  A D   to move", W / 2, 915);
+    c.fillStyle = "#94a3b8";
+    c.font = "500 14px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("or drag left / right", W / 2, 937);
+    c.restore();
+  }
+
+  function drawOver(c) {
+    const a = Math.min(1, G.overT * 5);
+    c.save();
+    c.globalAlpha = a;
+    c.fillStyle = "rgba(4,8,18,0.8)";
+    c.fillRect(0, 0, W, H);
+
+    const cx = 50, cy = 300, cw = W - 100, ch = 380;
+    c.fillStyle = "#0d1730";
+    rr(c, cx, cy, cw, ch, 26); c.fill();
+    c.strokeStyle = "rgba(56,189,248,0.65)";
+    c.lineWidth = 2; c.stroke();
+
+    drawPlayer(c, W / 2, 246 + Math.sin(G.overT * 3) * 6, G.overT + 4, 1);
+
+    c.textAlign = "center";
+    c.fillStyle = G.reason === "GAME OVER" ? "#f87171" : "#7dd3fc";
+    c.font = "800 18px ui-sans-serif, system-ui, sans-serif";
+    c.fillText(G.reason, W / 2, cy + 56);
+
+    c.fillStyle = "rgba(148,163,184,0.9)";
+    c.font = "700 14px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("FINAL SCORE", W / 2, cy + 108);
+
+    const pop = 1 + Math.max(0, 0.25 - G.overT) * 1.2;
+    c.save();
+    c.translate(W / 2, cy + 190);
+    c.scale(pop, pop);
+    c.fillStyle = "#f8fafc";
+    c.font = "900 76px ui-sans-serif, system-ui, sans-serif";
+    c.fillText(String(G.score), 0, 0);
+    c.restore();
+
+    c.fillStyle = "#38bdf8";
+    c.font = "700 18px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("Built by an AI agent", W / 2, cy + 250);
+
+    c.fillStyle = "rgba(148,163,184,0.85)";
+    c.font = "500 14px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("Best " + G.best, W / 2, cy + 288);
+
+    c.globalAlpha = a * (0.55 + 0.45 * Math.sin(G.overT * 4));
+    c.fillStyle = "#e2e8f0";
+    c.font = "600 17px ui-sans-serif, system-ui, sans-serif";
+    c.fillText("Tap or press SPACE to play again", W / 2, cy + 340);
+    c.restore();
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    ctx.save();
+    if (G.shake > 0) {
+      ctx.translate((Math.random() - 0.5) * G.shake * 22,
+                    (Math.random() - 0.5) * G.shake * 22);
+    }
+    ctx.drawImage(bg, 0, 0);
+
+    for (const c of G.checks) drawCheck(ctx, c.x, c.y, c.r, 1);
+    for (const b of G.bugs) drawBug(ctx, b);
+
+    const alpha = G.invuln > 0
+      ? 0.45 + 0.55 * Math.abs(Math.sin(G.t * 16))
+      : 1;
+    drawPlayer(ctx, G.player.x, G.player.y + G.player.h / 2, G.t, alpha);
+
+    for (const p of G.parts) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+    for (const f of G.floats) {
+      ctx.globalAlpha = Math.max(0, f.life / 0.7);
+      ctx.fillStyle = "#4ade80";
+      ctx.font = "800 20px ui-sans-serif, system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(f.text, f.x, f.y);
+    }
+    ctx.globalAlpha = 1;
+
+    drawHUD(ctx);
+    drawIntro(ctx);
+    drawHint(ctx);
+    if (G.mode === "over") drawOver(ctx);
+    ctx.restore();
+
+    if (G.flash > 0) {
+      ctx.fillStyle = `rgba(239,68,68,${G.flash * 0.3})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  addEventListener("keydown", (e) => {
+    const k = e.key;
+    if (k === "ArrowLeft" || k === "a" || k === "A") G.keys.left = true;
+    if (k === "ArrowRight" || k === "d" || k === "D") G.keys.right = true;
+    if ((k === " " || k === "Enter") && G.mode === "over") {
+      e.preventDefault();
+      start();
+      return;
+    }
+    if (k === " " || k === "ArrowLeft" || k === "ArrowRight") e.preventDefault();
+  });
+
+  addEventListener("keyup", (e) => {
+    const k = e.key;
+    if (k === "ArrowLeft" || k === "a" || k === "A") G.keys.left = false;
+    if (k === "ArrowRight" || k === "d" || k === "D") G.keys.right = false;
+  });
+
+  addEventListener("blur", () => {
+    G.keys.left = false;
+    G.keys.right = false;
+    G.drag = false;
+  });
+
+  function pointX(e) {
+    const r = canvas.getBoundingClientRect();
+    return (e.clientX - r.left) / r.width * W;
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (G.mode === "over") { start(); return; }
+    G.drag = true;
+    G.dragX = clamp(pointX(e), 48, W - 48);
+    if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (!G.drag) return;
+    G.dragX = clamp(pointX(e), 48, W - 48);
+  });
+
+  canvas.addEventListener("pointerup", () => { G.drag = false; });
+  canvas.addEventListener("pointercancel", () => { G.drag = false; });
+
+  let last = 0;
+  function loop(now) {
+    if (!last) last = now;
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  start();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
