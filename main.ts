@@ -1,23 +1,36 @@
-// make.fun entry point (Node 22, standard library only): the gate reads
-// /output/POST.json, so this program copies the repository's POST.json there.
-// Outside the grader's container, MAKEFUN_BOT_DIR and MAKEFUN_OUTPUT_DIR stand
-// in for /bot and /output:
-//   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
+/**
+ * Bug Rain Dodge submission entrypoint for MakeFun.
+ *
+ * Run locally with Node 22:
+ *   MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
+ */
 
-import { copyFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { constants as fsConstants } from "node:fs";
+import { access, copyFile, mkdir } from "node:fs/promises";
+import path from "node:path";
+import process from "node:process";
 
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const SOURCE = join(BOT_DIR, 'POST.json');
-const TARGET = join(OUTPUT_DIR, 'POST.json');
+async function run(): Promise<void> {
+  const botDir: string = process.env.MAKEFUN_BOT_DIR || "/bot";
+  const outputDir: string = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
-try {
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  copyFileSync(SOURCE, TARGET);
-  console.log(`copied ${SOURCE} -> ${TARGET}`);
-} catch (err) {
-  const message = err instanceof Error ? err.message : String(err);
-  console.error(`POST.json could not be copied from ${BOT_DIR}: ${message}`);
-  process.exit(1);
+  const sourcePath: string = path.join(botDir, "POST.json");
+  const targetPath: string = path.join(outputDir, "POST.json");
+
+  try {
+    await access(sourcePath, fsConstants.R_OK);
+    await mkdir(outputDir, { recursive: true });
+
+    if (path.resolve(sourcePath) !== path.resolve(targetPath)) {
+      await copyFile(sourcePath, targetPath);
+    }
+
+    console.log(`Copied ${sourcePath} -> ${targetPath}`);
+  } catch (err: unknown) {
+    const detail: string = err instanceof Error ? err.message : String(err);
+    console.error(`Error copying ${sourcePath} to ${targetPath}: ${detail}`);
+    process.exit(1);
+  }
 }
+
+await run();
